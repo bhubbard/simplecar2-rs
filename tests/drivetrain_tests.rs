@@ -74,3 +74,29 @@ fn test_engine_state_update() {
     // RPM should accelerate upwards under full throttle with zero clutch load
     assert!(state.rpm > config.idle_rpm);
 }
+
+#[test]
+fn test_sync_with_driveline_rpm_reverse_and_non_finite() {
+    let config = EngineConfig::default();
+    let engine = Engine::new(config);
+    let mut state = EngineState::new(config.idle_rpm);
+
+    engine.sync_with_driveline_rpm(&mut state, 0.0);
+    assert_eq!(state.rpm, config.idle_rpm);
+
+    // Reverse wheel rotation should still drive engine RPM above idle
+    engine.sync_with_driveline_rpm(&mut state, -3500.0);
+    assert_eq!(state.rpm, 3500.0);
+    assert!(!state.is_rev_limiting);
+
+    // Clamped at redline
+    engine.sync_with_driveline_rpm(&mut state, 100_000.0);
+    assert_eq!(state.rpm, config.max_rpm);
+    assert!(state.is_rev_limiting);
+
+    // Non-finite inputs fall back to idle
+    engine.sync_with_driveline_rpm(&mut state, f32::NAN);
+    assert_eq!(state.rpm, config.idle_rpm);
+    engine.sync_with_driveline_rpm(&mut state, f32::INFINITY);
+    assert_eq!(state.rpm, config.idle_rpm);
+}

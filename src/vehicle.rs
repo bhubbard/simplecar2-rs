@@ -520,12 +520,20 @@ impl Vehicle {
             net_torque += arm_to_mount.cross(sus_force.force_vector);
 
             if !sus_state.is_grounded {
-                // Free airborne wheel deceleration
-                let brake_t = inputs.brake * wheel_cfg.max_brake_torque;
+                // Free airborne wheel deceleration: clear contact state and apply drive/brake torques
+                let mut brake_t = inputs.brake * wheel_cfg.max_brake_torque;
+                if inputs.handbrake && wheel_cfg.has_handbrake {
+                    brake_t = brake_t.max(wheel_cfg.max_brake_torque * 1.5);
+                }
+                wheel_state.brake_torque = brake_t;
                 let inertia = wheel_cfg.rotational_inertia();
-                let spin_decel = (wheel_state.drive_torque - brake_t) / inertia;
-                wheel_state.angular_velocity += spin_decel * dt;
-                wheel_state.angular_velocity *= (1.0 - 0.5 * dt).max(0.0);
+                wheel_state.angular_velocity += (wheel_state.drive_torque / inertia) * dt;
+                wheel_state.angular_velocity =
+                    apply_rotational_resistance(wheel_state.angular_velocity, brake_t, inertia, dt);
+                wheel_state.angular_velocity *= (1.0 - 0.5 * dt).clamp(0.0, 1.0);
+                if inputs.handbrake && wheel_cfg.has_handbrake && wheel_state.angular_velocity.abs() < 5.0 {
+                    wheel_state.angular_velocity = 0.0;
+                }
                 wheel_state.slip = 0.0;
                 wheel_state.is_sliding = false;
                 wheel_state.tire_force_world = Vec3::ZERO;
@@ -564,8 +572,8 @@ impl Vehicle {
             let max_kinetic_friction = normal_force * wheel_cfg.kinetic_friction_coeff;
 
             wheel_state.is_sliding = friction_mag > max_static_friction;
-            wheel_state.slip = if max_static_friction > 1.0 {
-                friction_mag / max_static_friction
+            wheel_state.slip = if max_static_friction > 0.0 {
+                (friction_mag / max_static_friction).max(0.0)
             } else {
                 0.0
             };
@@ -584,27 +592,29 @@ impl Vehicle {
             net_torque += arm_to_contact.cross(tire_world_force);
 
             // Wheel rotational dynamics:
-            // I * d_omega/dt = T_drive - T_brake - F_long * radius - T_rolling_res
+            // I * d_omega/dt = T_drive - F_long * radius - T_resistive (clamped at 0)
             let mut brake_torque = inputs.brake * wheel_cfg.max_brake_torque;
             if inputs.handbrake && wheel_cfg.has_handbrake {
                 brake_torque = brake_torque.max(wheel_cfg.max_brake_torque * 1.5);
             }
             wheel_state.brake_torque = brake_torque;
 
-            let rolling_resistance_t = wheel_cfg.rolling_resistance_coeff
-                * normal_force
-                * wheel_cfg.radius
-                * wheel_state.angular_velocity.signum();
-
+            let rolling_resistance_t =
+                (wheel_cfg.rolling_resistance_coeff * normal_force * wheel_cfg.radius).max(0.0);
             let tire_reaction_torque = clamped_friction.z * wheel_cfg.radius;
 
-            let brake_opposing = brake_torque * wheel_state.angular_velocity.signum();
-            let net_wheel_torque = wheel_state.drive_torque - brake_opposing - tire_reaction_torque - rolling_resistance_t;
-
             let wheel_inertia = wheel_cfg.rotational_inertia();
-            let ang_accel = net_wheel_torque / wheel_inertia;
+            let net_active_torque = wheel_state.drive_torque - tire_reaction_torque;
+            wheel_state.angular_velocity += (net_active_torque / wheel_inertia) * dt;
 
-            wheel_state.angular_velocity += ang_accel * dt;
+            // Apply rolling resistance and braking symmetrically in both directions without reversing
+            let total_resistive_torque = rolling_resistance_t + brake_torque.max(0.0);
+            wheel_state.angular_velocity = apply_rotational_resistance(
+                wheel_state.angular_velocity,
+                total_resistive_torque,
+                wheel_inertia,
+                dt,
+            );
 
             // Handbrake lock check
             if inputs.handbrake && wheel_cfg.has_handbrake && wheel_state.angular_velocity.abs() < 5.0 {
@@ -637,5 +647,24 @@ impl Vehicle {
             aero_drag_force,
             aero_downforce,
         })
+    }
+}
+
+/// Applies a non-negative resistive torque opposing wheel rotation without reversing direction.
+#[inline]
+fn apply_rotational_resistance(
+    angular_velocity: f32,
+    resistive_torque: f32,
+    inertia: f32,
+    dt: f32,
+) -> f32 {
+    if inertia <= 0.0 || dt <= 0.0 || resistive_torque <= 0.0 {
+        return angular_velocity;
+    }
+    let delta = (resistive_torque / inertia) * dt;
+    if angular_velocity.abs() <= delta {
+        0.0
+    } else {
+        angular_velocity - angular_velocity.signum() * delta
     }
 }

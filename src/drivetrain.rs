@@ -167,11 +167,13 @@ impl Engine {
 
         if rpm < self.config.peak_power_rpm {
             // Power ramps up quadratically from idle (starting at 30% baseline torque)
-            let t = (rpm - self.config.idle_rpm) / (self.config.peak_power_rpm - self.config.idle_rpm);
+            let span = (self.config.peak_power_rpm - self.config.idle_rpm).max(1e-4);
+            let t = (rpm - self.config.idle_rpm) / span;
             0.3 + 0.7 * (t * t)
         } else {
             // Power gracefully tapers off past peak towards redline
-            let t = (rpm - self.config.peak_power_rpm) / (self.config.max_rpm - self.config.peak_power_rpm);
+            let span = (self.config.max_rpm - self.config.peak_power_rpm).max(1e-4);
+            let t = (rpm - self.config.peak_power_rpm) / span;
             1.0 - 0.9 * t
         }
     }
@@ -216,8 +218,16 @@ impl Engine {
     }
 
     /// Directly syncs engine RPM to driveline wheel feedback when fully locked.
+    ///
+    /// Uses the magnitude of `driveline_rpm` so reverse wheel rotation still drives engine RPM,
+    /// and guards against non-finite inputs (`NaN` / `±inf`).
     pub fn sync_with_driveline_rpm(&self, state: &mut EngineState, driveline_rpm: f32) {
-        state.rpm = driveline_rpm.clamp(self.config.idle_rpm, self.config.max_rpm);
+        let finite_rpm = if driveline_rpm.is_finite() {
+            driveline_rpm.abs()
+        } else {
+            0.0
+        };
+        state.rpm = finite_rpm.clamp(self.config.idle_rpm, self.config.max_rpm);
         state.is_rev_limiting = state.rpm >= self.config.max_rpm;
     }
 }
